@@ -15,6 +15,8 @@
 */
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <cerrno>
 #include "photon/common/alog.h"
 #include "photon/thread/thread.h"
 #include "photon/net/http/server.h"
@@ -28,8 +30,12 @@
 #include <photon/net/http/client.h>
 #include <photon/fs/localfs.h>
 
+#include <pthread.h>
+#include <string>
+#include <thread>
 #include <unistd.h>
 #include <fcntl.h>
+#include <vector>
 
 #include "../image_service.cpp"
 #include "../image_service.h"
@@ -38,6 +44,16 @@
 #include "../overlaybd/lsmt/file.h"
 
 char *test_ua = nullptr;
+
+namespace {
+
+pthread_barrier_t *create_dir_test_barrier = nullptr;
+
+void wait_for_create_dir_race() {
+    pthread_barrier_wait(create_dir_test_barrier);
+}
+
+} // namespace
 
 photon::net::ISocketServer *new_server(std::string ip, uint16_t port) {
     auto server = photon::net::new_tcp_socket_server();
@@ -62,6 +78,47 @@ TEST(ImageTest, AccelerateURL) {
     EXPECT_EQ(check_accelerate_url("https://localhost:64209/accelerate"), false);
     EXPECT_EQ(check_accelerate_url("https://127.0.0.1:64209/accelerate"), false);
 
+}
+
+TEST(ImageTest, CreateDirConcurrentCreation) {
+    const int workers = 8;
+    const int trials = 10;
+    const std::string base_dir = "/tmp/overlaybd_create_dir_race_test_" + std::to_string(getpid());
+
+    for (int trial = 0; trial < trials; trial++) {
+        const std::string dir = base_dir + "_" + std::to_string(trial);
+        rmdir(dir.c_str());
+        ASSERT_EQ(-1, access(dir.c_str(), F_OK));
+        ASSERT_EQ(ENOENT, errno);
+
+        pthread_barrier_t barrier;
+        ASSERT_EQ(0, pthread_barrier_init(&barrier, nullptr, workers));
+        create_dir_test_barrier = &barrier;
+
+        std::atomic<int> failures{0};
+        std::atomic<int> successes{0};
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (int i = 0; i < workers; i++) {
+            threads.emplace_back([&] {
+                if (create_dir_impl(dir.c_str(), wait_for_create_dir_race)) {
+                    successes.fetch_add(1);
+                } else {
+                    failures.fetch_add(1);
+                }
+            });
+        }
+        for (auto &thread : threads) {
+            thread.join();
+        }
+
+        create_dir_test_barrier = nullptr;
+        pthread_barrier_destroy(&barrier);
+        rmdir(dir.c_str());
+
+        EXPECT_EQ(workers, successes.load()) << "trial " << trial;
+        EXPECT_EQ(0, failures.load()) << "trial " << trial;
+    }
 }
 
 

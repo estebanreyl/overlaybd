@@ -16,6 +16,11 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/image_service_test
 )
 
+add_test(
+    NAME image_service_create_dir_race_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/image_service_test --gtest_filter=ImageTest.CreateDirConcurrentCreation
+)
+
 
 add_executable(simple_credsrv_test simple_credsrv_test.cpp)
 add_test(

@@ -46,7 +46,11 @@ struct ImageRef {
     std::vector<std::string> seg; // cr: seg_0, ns: seg_1, repo: seg_2, seg_3,...
 };
 
-bool create_dir(const char *dirname) {
+namespace {
+
+typedef void (*CreateDirBeforeMkdirHook)();
+
+bool create_dir_impl(const char *dirname, CreateDirBeforeMkdirHook before_mkdir) {
     auto lfs = new_localfs_adaptor();
     if (lfs == nullptr) {
         LOG_ERRNO_RETURN(0, false, "new localfs_adaptor failed");
@@ -55,11 +59,26 @@ bool create_dir(const char *dirname) {
     if (lfs->access(dirname, 0) == 0) {
         return true;
     }
+    // Test seam for deterministically exercising the access-to-mkdir race.
+    if (before_mkdir != nullptr) {
+        before_mkdir();
+    }
     if (lfs->mkdir(dirname, 0644) == 0) {
         LOG_INFO("dir ` doesn't exist. create succ.", dirname);
         return true;
     }
+    auto mkdir_errno = errno;
+    if (mkdir_errno == EEXIST || lfs->access(dirname, 0) == 0) {
+        return true;
+    }
+    errno = mkdir_errno;
     LOG_ERRNO_RETURN(0, false, "dir ` doesn't exist. create failed.", dirname);
+}
+
+} // namespace
+
+bool create_dir(const char *dirname) {
+    return create_dir_impl(dirname, nullptr);
 }
 
 int parse_blob_url(const std::string &url, struct ImageRef &ref) {
@@ -434,7 +453,11 @@ int ImageService::init() {
         } else if (cache_type == "ocf") {
             auto namespace_dir = std::string(cache_dir + "/namespace");
             if (::access(namespace_dir.c_str(), F_OK) != 0 && ::mkdir(namespace_dir.c_str(), 0755) != 0) {
-                LOG_ERRNO_RETURN(0, -1, "failed to create namespace_dir");
+                auto mkdir_errno = errno;
+                if (mkdir_errno != EEXIST && ::access(namespace_dir.c_str(), F_OK) != 0) {
+                    errno = mkdir_errno;
+                    LOG_ERRNO_RETURN(0, -1, "failed to create namespace_dir");
+                }
             }
             auto namespace_fs = new_localfs_adaptor(namespace_dir.c_str());
             if (namespace_fs == nullptr) {
